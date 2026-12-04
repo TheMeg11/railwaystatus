@@ -17,15 +17,62 @@ def context(created=None, credit=2, days=10, trial=True):
 class Tests(unittest.TestCase):
     def test_private_user_only_and_command(self):
         update = {"message": {"chat": {"type": "private", "id": 42}, "from": {"id": 42}, "text": "/start"}}
-        self.assertTrue(bot.is_authorized_start(update, 42))
-        self.assertFalse(bot.is_authorized_start(update, 43))
+        self.assertTrue(bot.authorized_command(update, 42))
+        self.assertFalse(bot.authorized_command(update, 43))
         update["message"]["chat"]["type"] = "group"
-        self.assertFalse(bot.is_authorized_start(update, 42))
+        self.assertFalse(bot.authorized_command(update, 42))
         update["message"]["chat"]["type"] = "private"
         update["message"]["from"]["id"] = 43
-        self.assertFalse(bot.is_authorized_start(update, 42))
+        self.assertFalse(bot.authorized_command(update, 42))
         update["message"]["text"] = ""
-        self.assertFalse(bot.is_authorized_start(update, 42))
+        self.assertFalse(bot.authorized_command(update, 42))
+
+    def test_commands_remain_private(self):
+        update = {"message": {"chat": {"type": "private", "id": 42}, "from": {"id": 42}, "text": "/usage"}}
+        self.assertEqual(bot.authorized_command(update, 42), "/usage")
+        update["message"]["text"] = "/help"
+        self.assertEqual(bot.authorized_command(update, 42), "/help")
+        update["message"]["chat"]["type"] = "group"
+        self.assertIsNone(bot.authorized_command(update, 42))
+        update["message"]["chat"]["type"] = "private"
+        update["message"]["from"]["id"] = 10
+        self.assertIsNone(bot.authorized_command(update, 42))
+
+    def test_once_requires_only_railway_configuration(self):
+        with patch.dict("os.environ", {"RAILWAY_API_TOKEN": "secret", "RAILWAY_WORKSPACE_ID": "workspace"}, clear=True):
+            self.assertEqual(bot.configuration(once=True)["RAILWAY_WORKSPACE_ID"], "workspace")
+            with self.assertRaises(SystemExit):
+                bot.configuration(once=False)
+
+    def test_main_once_prints_report_without_telegram(self):
+        with patch.dict("os.environ", {"RAILWAY_API_TOKEN": "secret", "RAILWAY_WORKSPACE_ID": "workspace"}, clear=True), \
+             patch("sys.argv", ["bot.py", "--once"]), patch.object(bot, "report", return_value="report") as report, \
+             patch.object(bot, "telegram") as telegram, patch("builtins.print") as output:
+            bot.main()
+        report.assert_called_once_with("secret", "workspace")
+        telegram.assert_not_called()
+        output.assert_called_once_with("report")
+
+    def test_graphql_error_hints_are_whitelisted(self):
+        payload = {"errors": [{"message": 'Cannot query field "trialDaysRemaining" on type Customer. secret-token',
+                               "extensions": {"code": "GRAPHQL_VALIDATION_FAILED"}}]}
+        hint = bot.graphql_error_hint(payload)
+        self.assertEqual(hint, "GRAPHQL_VALIDATION_FAILED, unsupported schema field/type: trialDaysRemaining")
+        self.assertNotIn("secret-token", hint)
+        self.assertEqual(bot.graphql_error_hint({"errors": [{"message": "Not Authorized secret-token", "extensions": {"code": "secret-token"}}]}), "NOT_AUTHORIZED")
+
+    def test_railway_http_graphql_validation_diagnostic(self):
+        import io
+        import json
+        from urllib.error import HTTPError
+        body = json.dumps({"errors": [{"message": 'Cannot query field "createdAt" on type X', "extensions": {"code": "GRAPHQL_VALIDATION_FAILED"}}]}).encode()
+        error = HTTPError(bot.RAILWAY_URL, 400, "secret-token", {}, io.BytesIO(body))
+        with patch.object(bot, "urlopen", side_effect=error):
+            with self.assertRaises(bot.APIError) as raised:
+                bot.graphql("secret-token", "query", {})
+        self.assertIn("HTTP 400", str(raised.exception))
+        self.assertIn("GRAPHQL_VALIDATION_FAILED", str(raised.exception))
+        self.assertNotIn("secret-token", str(raised.exception))
 
     def test_cost_metric_conversion(self):
         self.assertAlmostEqual(bot.cost([{"measurement": "CPU_USAGE", "value": 43200},

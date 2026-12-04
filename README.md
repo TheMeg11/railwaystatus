@@ -1,12 +1,12 @@
 # Railway Status Telegram Bot
 
-A small private Telegram bot for a **Railway trial workspace**. Send `/start` in a private chat to get an English report of remaining trial days and usage credit, estimated credit runway, today's and yesterday's usage, this week's usage, and average usage per 24 hours. No database or paid dependencies are needed.
+A small private Telegram bot for a **Railway trial workspace**. Send `/start` or `/usage` in a private chat to get an English report of remaining trial days and usage credit, estimated credit runway, today's and yesterday's usage, this week's usage, and average usage per 24 hours. `/help` shows the available commands. No database or paid dependencies are needed.
 
 ## Deploy on Railway
 
 1. Create a bot with [@BotFather](https://t.me/BotFather) and copy its bot token.
 2. Find your **numeric Telegram user ID**, for example using a Telegram user-info bot. This is not your username. Only that user can request the report, and only in a private chat.
-3. In Railway account settings, create an **account API token** with access to the workspace's billing and usage. A project token is not sufficient for workspace billing. Find the workspace ID in the workspace settings or its URL. The token gives access to your account: keep it secret and never commit it.
+3. In Railway account settings, create an **account API token** with access to the workspace's billing and usage. A project token is not sufficient for workspace billing. Select your workspace, press Ctrl+K (Cmd+K on Mac), and choose **Copy Active Workspace ID**. The token gives access to your account: keep it secret and never commit it.
 4. Deploy this repository as a new Railway service. Under the service's **Variables**, set:
 
    | Variable | Value |
@@ -33,7 +33,11 @@ Requires Python 3.9+. Set the four environment variables shown in `.env.example`
 
 ```sh
 python bot.py
+# Print a single Railway report without starting Telegram polling:
+python bot.py --once
 python -m unittest discover -s tests -v
 ```
 
-The bot stores no credentials or state on disk and uses no external Python packages. Logs avoid printing tokens. If it cannot connect, check variables, workspace access, Railway service logs, outbound network restrictions and whether a webhook or another running instance is using the bot token.
+`--once` needs only `RAILWAY_API_TOKEN` and `RAILWAY_WORKSPACE_ID`; normal polling requires all four variables. The workspace ID remains explicit to avoid accidentally reporting the wrong workspace.
+
+The bot stores no credentials or state on disk and uses no external Python packages. Logs avoid printing tokens, URLs, and raw API errors. Railway HTTP status codes and selected safe GraphQL error categories are logged for troubleshooting. HTTP 401/403 can indicate authentication, permissions or an edge/network block; HTTP 400 can indicate a query/schema problem; HTTP 429 indicates rate limiting. Check your token and workspace access, service logs, outbound network restrictions and whether a webhook or another running instance is using the bot token. Never share your tokens when sharing logs.
