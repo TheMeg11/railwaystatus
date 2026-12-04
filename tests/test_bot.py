@@ -1,0 +1,83 @@
+import unittest
+from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
+
+import bot
+
+UTC = timezone.utc
+NOW = datetime(2026, 12, 2, 12, tzinfo=UTC)  # Wednesday
+
+
+def context(created=None, credit=2, days=10, trial=True):
+    return {"workspace": {"name": "Home", "createdAt": bot.iso(created or NOW - timedelta(days=20)),
+                          "customer": {"isTrialing": trial, "trialDaysRemaining": days,
+                                       "remainingUsageCreditBalance": credit}}}
+
+
+class Tests(unittest.TestCase):
+    def test_private_user_only_and_command(self):
+        update = {"message": {"chat": {"type": "private", "id": 42}, "from": {"id": 42}, "text": "/start"}}
+        self.assertTrue(bot.is_authorized_start(update, 42))
+        self.assertFalse(bot.is_authorized_start(update, 43))
+        update["message"]["chat"]["type"] = "group"
+        self.assertFalse(bot.is_authorized_start(update, 42))
+        update["message"]["chat"]["type"] = "private"
+        update["message"]["from"]["id"] = 43
+        self.assertFalse(bot.is_authorized_start(update, 42))
+        update["message"]["text"] = ""
+        self.assertFalse(bot.is_authorized_start(update, 42))
+
+    def test_cost_metric_conversion(self):
+        self.assertAlmostEqual(bot.cost([{"measurement": "CPU_USAGE", "value": 43200},
+                                         {"measurement": "NETWORK_TX_GB", "value": 2}]), 20.1)
+        self.assertEqual(bot.cost([]), 0)
+        with self.assertRaises(bot.APIError):
+            bot.cost([{"measurement": "CPU_USAGE", "value": float("nan")}])
+
+    def test_windows_average_and_runway(self):
+        calls = []
+        def usage(token, workspace, start, end):
+            calls.append((start, end))
+            return [1, 2, 3, 7][len(calls) - 1]
+        with patch.object(bot, "graphql", return_value=context()), patch.object(bot, "usage", side_effect=usage):
+            result = bot.report("token", "id", NOW)
+        self.assertEqual(calls, [(NOW.replace(hour=0), NOW),
+                                 (NOW.replace(hour=0) - timedelta(days=1), NOW.replace(hour=0)),
+                                 (NOW.replace(hour=0) - timedelta(days=2), NOW),
+                                 (NOW - timedelta(days=7), NOW)])
+        self.assertIn("🚂 Railway usage — Home", result)
+        self.assertIn("💰 Remaining usage credit: $2.0000", result)
+        self.assertIn("📊 Average per 24 hours: $1.0000", result)
+        self.assertIn("Estimated credit runway: 2.0 days", result)
+        self.assertIn("Trial time remaining: 10 days", result)
+
+    def test_new_workspace_and_partial_failure(self):
+        with patch.object(bot, "graphql", return_value=context(created=NOW - timedelta(days=2))), \
+             patch.object(bot, "usage", side_effect=[1, bot.APIError(), 2, 1]) as usage:
+            result = bot.report("token", "id", NOW)
+        self.assertEqual(usage.call_args_list[-1].args[2], NOW - timedelta(days=2))
+        self.assertIn("Yesterday: Unavailable", result)
+        self.assertIn("Average per 24 hours: $0.5000", result)
+        self.assertIn("Estimated credit runway: 4.0 days", result)
+
+    def test_no_usage_and_inactive_trial(self):
+        with patch.object(bot, "graphql", return_value=context(trial=False)), patch.object(bot, "usage", return_value=0):
+            self.assertIn("not currently trialing", bot.report("token", "id", NOW))
+        with patch.object(bot, "graphql", return_value=context()), patch.object(bot, "usage", return_value=0):
+            self.assertIn("no measurable usage", bot.report("token", "id", NOW))
+
+    def test_http_errors_do_not_expose_token(self):
+        from urllib.error import URLError
+        with patch.object(bot, "urlopen", side_effect=URLError("secret-token")):
+            with self.assertRaises(bot.APIError) as error:
+                bot.telegram("secret-token", "getUpdates", {})
+            self.assertNotIn("secret-token", str(error.exception))
+
+    def test_graphql_errors_are_not_zero_usage(self):
+        with patch.object(bot, "request_json", return_value={"errors": [{"message": "no access"}], "data": {}}):
+            with self.assertRaises(bot.APIError):
+                bot.graphql("token", "query", {})
+
+
+if __name__ == "__main__":
+    unittest.main()
