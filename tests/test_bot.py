@@ -73,6 +73,16 @@ class Tests(unittest.TestCase):
                 bot.telegram("secret-token", "getUpdates", {})
             self.assertNotIn("secret-token", str(error.exception))
 
+    def test_http_status_is_reported_without_url_or_response(self):
+        from urllib.error import HTTPError
+        error = HTTPError("https://api.telegram.org/botsecret-token/getUpdates", 401,
+                          "secret-token", {}, None)
+        with patch.object(bot, "urlopen", side_effect=error):
+            with self.assertRaises(bot.APIError) as raised:
+                bot.telegram("secret-token", "getUpdates", {})
+        self.assertEqual(str(raised.exception), "HTTP 401")
+        self.assertNotIn("secret-token", str(raised.exception))
+
     def test_graphql_errors_are_not_zero_usage(self):
         with patch.object(bot, "request_json", return_value={"errors": [{"message": "no access"}], "data": {}}):
             with self.assertRaises(bot.APIError):
