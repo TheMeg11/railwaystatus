@@ -113,6 +113,52 @@ class Tests(unittest.TestCase):
         with patch.object(bot, "graphql", return_value=context()), patch.object(bot, "usage", return_value=0):
             self.assertIn("no measurable usage", bot.report("token", "id", NOW))
 
+    def test_service_usage_aggregates_per_service_and_unattributed(self):
+        rows = [
+            {"measurement": "CPU_USAGE", "value": 2160, "tags": {"projectId": "p1", "serviceId": "s1"}},
+            {"measurement": "NETWORK_TX_GB", "value": 2, "tags": {"projectId": "p1", "serviceId": "s1"}},
+            {"measurement": "MEMORY_USAGE_GB", "value": 4320, "tags": {"projectId": "p2", "serviceId": "s2"}},
+            {"measurement": "DISK_USAGE_GB", "value": 2880, "tags": {"projectId": "p1", "serviceId": None}},
+        ]
+        names = {("p1", "s1"): ("App", "api", False), ("p2", "s2"): ("Other", "db", True)}
+        with patch.object(bot, "graphql", return_value={"usage": rows}) as gql, patch.object(bot, "service_names", return_value=names):
+            lines = bot.service_usage_lines("token", "workspace")
+        self.assertEqual(lines, ["• App / api: $1.1000", "• Other / db (deleted): $1.0000", "• Other / unattributed usage: $0.0100"])
+        self.assertNotIn("startDate", gql.call_args.args[1])  # Railway's default is current billing period.
+        self.assertIn("includeDeleted: true", gql.call_args.args[1])
+
+    def test_missing_names_and_usage_failure_do_not_hide_report(self):
+        rows = [{"measurement": "CPU_USAGE", "value": 2160, "tags": {"projectId": "p1", "serviceId": "s1"}}]
+        with patch.object(bot, "graphql", return_value={"usage": rows}), patch.object(bot, "service_names", return_value={}):
+            self.assertIn("Project p1 / Service s1: $1.0000", bot.service_section("token", "workspace"))
+        with patch.object(bot, "graphql", side_effect=bot.APIError("HTTP 403")):
+            self.assertIn("Unavailable", bot.service_section("token", "workspace"))
+        with patch.object(bot, "graphql", return_value={"usage": []}):
+            self.assertIn("No metered usage yet", bot.service_section("token", "workspace"))
+
+    def test_service_names_pagination(self):
+        page1 = {"edges": [{"node": {"id": "s1", "name": "api", "deletedAt": None}}],
+                 "pageInfo": {"hasNextPage": True, "endCursor": "next-service"}}
+        page2 = {"edges": [{"node": {"id": "s2", "name": "db", "deletedAt": "date"}}],
+                 "pageInfo": {"hasNextPage": False, "endCursor": None}}
+        projects1 = {"edges": [{"node": {"id": "p1", "name": "first", "services": page1}}],
+                     "pageInfo": {"hasNextPage": True, "endCursor": "next-project"}}
+        projects2 = {"edges": [{"node": {"id": "p2", "name": "second", "services": page2}}],
+                     "pageInfo": {"hasNextPage": False, "endCursor": None}}
+        with patch.object(bot, "graphql", side_effect=[{"projects": projects1}, {"project": {"services": page2}}, {"projects": projects2}]) as gql:
+            names = bot.service_names("token", "workspace")
+        self.assertEqual(names[("p1", "s1")], ("first", "api", False))
+        self.assertEqual(names[("p1", "s2")], ("first", "db", True))
+        self.assertEqual(names[("p2", "s2")], ("second", "db", True))
+        self.assertEqual(gql.call_args_list[1].args[2], {"id": "p1", "after": "next-service"})
+        self.assertEqual(gql.call_args_list[2].args[2], {"id": "workspace", "after": "next-project"})
+
+    def test_service_section_limits_message_size(self):
+        with patch.object(bot, "service_usage_lines", return_value=["• " + "😀" * 100 + ": $1.0000"] * 100):
+            result = bot.service_section("token", "workspace")
+        self.assertIn("more (not shown)", result)
+        self.assertLess(len(result.encode("utf-16-le")) // 2, 2600)
+
     def test_http_errors_do_not_expose_token(self):
         from urllib.error import URLError
         with patch.object(bot, "urlopen", side_effect=URLError("secret-token")):

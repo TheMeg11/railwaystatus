@@ -30,6 +30,26 @@ USAGE_QUERY = '''query Usage($id: String!, $start: DateTime!, $end: DateTime!, $
 }'''
 
 
+SERVICE_USAGE_QUERY = '''query ServiceUsage($id: String!, $measurements: [MetricMeasurement!]!) {
+  usage(workspaceId: $id, measurements: $measurements, groupBy: [PROJECT_ID, SERVICE_ID], includeDeleted: true) {
+    measurement value tags { projectId serviceId }
+  }
+}'''
+PROJECTS_QUERY = '''query ServiceNames($id: String!, $after: String) {
+  projects(workspaceId: $id, first: 100, after: $after, includeDeleted: true) {
+    edges { node { id name services(first: 100) {
+      edges { node { id name deletedAt } } pageInfo { hasNextPage endCursor }
+    } } }
+    pageInfo { hasNextPage endCursor }
+  }
+}'''
+MORE_SERVICES_QUERY = '''query MoreServiceNames($id: String!, $after: String!) {
+  project(id: $id) { services(first: 100, after: $after) {
+    edges { node { id name deletedAt } } pageInfo { hasNextPage endCursor }
+  } }
+}'''
+
+
 class APIError(Exception):
     pass
 
@@ -136,6 +156,108 @@ def usage(token, workspace_id, start, end):
     return cost(data.get("usage"))
 
 
+def next_cursor(connection):
+    info = connection["pageInfo"]
+    if not info["hasNextPage"]:
+        return None
+    cursor = info["endCursor"]
+    if not isinstance(cursor, str) or not cursor:
+        raise APIError("Railway pagination cursor is missing")
+    return cursor
+
+
+def service_names(token, workspace_id):
+    """Look up service names; never hide costs when names cannot be retrieved."""
+    names = {}
+    project_cursor = None
+    seen_project_cursors = set()
+    try:
+        while True:
+            data = graphql(token, PROJECTS_QUERY, {"id": workspace_id, "after": project_cursor})
+            projects = data["projects"]
+            for edge in projects["edges"]:
+                project = edge["node"]
+                services = project["services"]
+                seen_service_cursors = set()
+                while True:
+                    for service_edge in services["edges"]:
+                        service = service_edge["node"]
+                        names[(project["id"], service["id"])] = (
+                            project["name"], service["name"], bool(service.get("deletedAt")))
+                    cursor = next_cursor(services)
+                    if not cursor:
+                        break
+                    if cursor in seen_service_cursors:
+                        raise APIError("Railway service pagination repeated a cursor")
+                    seen_service_cursors.add(cursor)
+                    services = graphql(token, MORE_SERVICES_QUERY, {"id": project["id"], "after": cursor})["project"]["services"]
+            project_cursor = next_cursor(projects)
+            if not project_cursor:
+                break
+            if project_cursor in seen_project_cursors:
+                raise APIError("Railway project pagination repeated a cursor")
+            seen_project_cursors.add(project_cursor)
+    except (APIError, KeyError, TypeError) as exc:
+        # IDs are still displayed for any services that could not be resolved.
+        logging.warning("Some Railway service names are unavailable (%s)", type(exc).__name__)
+    return names
+
+
+def service_usage_lines(token, workspace_id):
+    data = graphql(token, SERVICE_USAGE_QUERY, {"id": workspace_id, "measurements": MEASUREMENTS})
+    rows = data.get("usage")
+    if not isinstance(rows, list):
+        raise APIError("Invalid Railway service usage response")
+    totals = {}
+    for row in rows:
+        try:
+            tags = row["tags"]
+            key = (tags.get("projectId"), tags.get("serviceId"))
+            if any(value is not None and not isinstance(value, str) for value in key):
+                raise TypeError()
+            totals[key] = totals.get(key, 0.0) + cost([row])
+        except (KeyError, TypeError, AttributeError):
+            raise APIError("Invalid Railway service usage tags") from None
+    names = service_names(token, workspace_id) if totals else {}
+    lines = []
+    for (project_id, service_id), amount in sorted(totals.items(), key=lambda item: -item[1]):
+        if not service_id:
+            label = "Other / unattributed usage"
+        else:
+            project_name, service_name, deleted = names.get((project_id, service_id),
+                (f"Project {project_id or 'unknown'}", f"Service {service_id}", False))
+            # Avoid line breaks/control characters in external names, and limit message size.
+            project_name = " ".join(str(project_name).split())[:60]
+            service_name = " ".join(str(service_name).split())[:60]
+            label = f"{project_name} / {service_name}" + (" (deleted)" if deleted else "")
+        lines.append(f"• {label}: ${amount:.4f}")
+    return lines
+
+
+def service_section(token, workspace_id):
+    try:
+        lines = service_usage_lines(token, workspace_id)
+    except APIError as exc:
+        logging.warning("Railway service usage is unavailable: %s", exc)
+        return "\n\n🧩 Services (current billing period): Unavailable"
+    if not lines:
+        return "\n\n🧩 Services (current billing period): No metered usage yet"
+    # Leave room for the rest of the report and Telegram's 4096-character limit.
+    selected = []
+    length = 0
+    for line in lines:
+        # Telegram measures text in UTF-16 code units.
+        line_length = len((line + "\n").encode("utf-16-le")) // 2
+        if length + line_length > 2400:
+            break
+        selected.append(line)
+        length += line_length
+    remaining = len(lines) - len(selected)
+    if remaining:
+        selected.append(f"… and {remaining} more (not shown)")
+    return "\n\n🧩 Services (current billing period, estimated):\n" + "\n".join(selected)
+
+
 def report(token, workspace_id, now=None):
     now = now or datetime.now(UTC)
     data = graphql(token, CONTEXT_QUERY, {"id": workspace_id})
@@ -187,7 +309,8 @@ def report(token, workspace_id, now=None):
             f"📈 Today: {money(values['today'])}\n"
             f"📉 Yesterday: {money(values['yesterday'])}\n"
             f"🗓️ This week: {money(values['week'])}\n"
-            f"📊 Average per 24 hours: {money(avg)}\n\n"
+            f"📊 Average per 24 hours: {money(avg)}"
+            + service_section(token, workspace_id) + "\n\n"
             "ℹ️ UTC; week starts Monday. Average uses up to the last 7 days. "
             "Usage and runway are estimates; trial ends when time or credit runs out.")
 

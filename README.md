@@ -1,6 +1,6 @@
 # Railway Status Telegram Bot
 
-A small private Telegram bot for a **Railway trial workspace**. Send `/start` or `/usage` in a private chat to get an English report of remaining trial days and usage credit, estimated credit runway, today's and yesterday's usage, this week's usage, and average usage per 24 hours. `/help` shows the available commands. No database or paid dependencies are needed.
+A small private Telegram bot for a **Railway trial workspace**. Send `/start` or `/usage` in a private chat to get an English report of remaining trial days and usage credit, estimated credit runway, today's and yesterday's usage, this week's usage, average usage per 24 hours, and estimated per-service usage in the current billing period. `/help` shows the available commands. No database or paid dependencies are needed.
 
 ## Deploy on Railway
 
@@ -24,6 +24,7 @@ The bot itself consumes Railway resources and counts towards the monitored works
 
 - The workspace customer API supplies `trialDaysRemaining` and `remainingUsageCreditBalance` (in USD). These are Railway's reported values and may be cached. Check them against the Railway dashboard; credit types and API behavior can change. Trial days and estimated runway are shown separately because the trial can end when either runs out. A non-trial workspace is not treated as an active trial.
 - Cost estimates are based on Railway's aggregated workspace metrics for CPU, memory, egress, disk and backups, including deleted projects. Conversion follows the [Railway CLI](https://github.com/railwayapp/cli/blob/master/src/commands/usage.rs) rates: $20/vCPU-month, $10/GB-month RAM, $0.05/GB egress, and $0.15/GB-month disk and backups, using a 43,200-minute month. Prices and meters can change; these figures may differ from the dashboard or final invoice and do not cover other charges or special pricing.
+- Per-service costs use the same resource rates and are grouped by project and service for the **current billing period**, not the entire lifetime. Deleted resources are included where Railway provides their metrics; costs without a service ID are listed as unattributed. Services without reported usage do not appear. Service names fall back to IDs if they cannot be loaded, and long lists are truncated to fit Telegram.
 - Days run midnight-to-midnight UTC; the week starts Monday UTC. Today and this week run up to the report time. Average per 24 hours is the last 7 days of estimated resource cost divided by the elapsed days, or since workspace creation if younger. Estimated credit runway is the remaining credit divided by that average; it is not capped by the time remaining. A zero or unavailable rate does not yield a prediction. Very recent workspaces or usage spikes can make estimates unstable.
 - If an individual usage query fails, that value is `Unavailable`, not zero. If trial details cannot be retrieved, the bot returns an error instead of inventing values. Usage reporting can lag.
 
