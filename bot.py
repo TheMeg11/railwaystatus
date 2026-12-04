@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """A private, long-polling Telegram bot for Railway trial usage."""
+import argparse
 import json
 import logging
 import math
@@ -33,14 +34,55 @@ class APIError(Exception):
     pass
 
 
+# Never display arbitrary server messages, URLs, or request variables in logs.
+ERROR_CODES = {"GRAPHQL_PARSE_FAILED", "GRAPHQL_VALIDATION_FAILED", "BAD_USER_INPUT",
+               "INTERNAL_SERVER_ERROR", "UNAUTHENTICATED", "FORBIDDEN"}
+QUERY_FIELDS = ("createdAt", "customer", "isTrialing", "trialDaysRemaining",
+                "remainingUsageCreditBalance", "usage", "includeDeleted", "workspaceId",
+                "MetricMeasurement", "BACKUP_USAGE_GB")
+
+
+def graphql_error_hint(payload):
+    """Return only whitelisted diagnostic information; discard raw API errors."""
+    if not isinstance(payload, dict) or not isinstance(payload.get("errors"), list):
+        return ""
+    hints = []
+    for item in payload["errors"][:5]:
+        if not isinstance(item, dict):
+            continue
+        extensions = item.get("extensions")
+        code = extensions.get("code") if isinstance(extensions, dict) else None
+        if isinstance(code, str) and code in ERROR_CODES and code not in hints:
+            hints.append(code)
+        message = item.get("message")
+        if isinstance(message, str):
+            if "not authorized" in message.lower() or "unauthorized" in message.lower():
+                if "NOT_AUTHORIZED" not in hints:
+                    hints.append("NOT_AUTHORIZED")
+            for field in QUERY_FIELDS:
+                if (f'Cannot query field "{field}"' in message or
+                        f'Unknown argument "{field}"' in message or
+                        f'Value "{field}" does not exist in' in message or
+                        f'Unknown type "{field}"' in message):
+                    hint = f"unsupported schema field/type: {field}"
+                    if hint not in hints:
+                        hints.append(hint)
+    return ", ".join(hints)
+
+
 def request_json(url, payload, headers=None, timeout=15):
     request = Request(url, json.dumps(payload).encode(), {"Content-Type": "application/json", **(headers or {})})
     try:
         with urlopen(request, timeout=timeout) as response:
             result = json.load(response)
     except HTTPError as exc:
-        # Only log the numeric status, never the URL, headers, or response body.
-        raise APIError(f"HTTP {exc.code}") from None
+        hint = ""
+        if url == RAILWAY_URL:
+            try:
+                hint = graphql_error_hint(json.loads(exc.read(65536)))
+            except (ValueError, OSError):
+                pass
+        raise APIError(f"HTTP {exc.code}" + (f" ({hint})" if hint else "")) from None
     except (URLError, TimeoutError, OSError, ValueError) as exc:
         # Never include exception strings: Telegram URLs contain the bot token.
         raise APIError(f"Request failed ({type(exc).__name__})") from None
@@ -57,9 +99,13 @@ def telegram(token, method, payload, timeout=15):
 
 
 def graphql(token, query, variables):
-    result = request_json(RAILWAY_URL, {"query": query, "variables": variables}, {"Authorization": f"Bearer {token}"})
-    if result.get("errors") or not isinstance(result.get("data"), dict):
-        raise APIError("Railway API query failed; check token, workspace ID and permissions")
+    result = request_json(RAILWAY_URL, {"query": query, "variables": variables},
+                          {"Authorization": f"Bearer {token}", "User-Agent": "railway-status-bot/1.0"})
+    if result.get("errors"):
+        hint = graphql_error_hint(result)
+        raise APIError("Railway GraphQL error" + (f" ({hint})" if hint else ""))
+    if not isinstance(result.get("data"), dict):
+        raise APIError("Invalid Railway API response")
     return result["data"]
 
 
@@ -146,28 +192,50 @@ def report(token, workspace_id, now=None):
             "Usage and runway are estimates; trial ends when time or credit runs out.")
 
 
-def is_authorized_start(update, user_id):
+def authorized_command(update, user_id):
     message = update.get("message") or {}
     chat = message.get("chat") or {}
     sender = message.get("from") or {}
-    text = message.get("text", "")
-    return (chat.get("type") == "private" and chat.get("id") == user_id
-            and sender.get("id") == user_id and text.strip().split(maxsplit=1)[0:1] == ["/start"])
+    text = message.get("text") or ""
+    if chat.get("type") != "private" or chat.get("id") != user_id or sender.get("id") != user_id:
+        return None
+    command = text.strip().split(maxsplit=1)[0:1]
+    if command and command[0] in ("/start", "/usage", "/help"):
+        return command[0]
+    return None
 
 
-def main():
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    required = ("TELEGRAM_BOT_TOKEN", "TELEGRAM_USER_ID", "RAILWAY_API_TOKEN", "RAILWAY_WORKSPACE_ID")
+def configuration(once=False):
+    required = ["RAILWAY_API_TOKEN", "RAILWAY_WORKSPACE_ID"]
+    if not once:
+        required += ["TELEGRAM_BOT_TOKEN", "TELEGRAM_USER_ID"]
     config = {key: os.environ.get(key, "").strip() for key in required}
     missing = [key for key, value in config.items() if not value]
     if missing:
         raise SystemExit("Missing environment variables: " + ", ".join(missing))
-    try:
-        user_id = int(config["TELEGRAM_USER_ID"])
-        if user_id <= 0:
-            raise ValueError()
-    except ValueError:
-        raise SystemExit("TELEGRAM_USER_ID must be a positive numeric Telegram user ID") from None
+    if not once:
+        try:
+            config["TELEGRAM_USER_ID"] = int(config["TELEGRAM_USER_ID"])
+            if config["TELEGRAM_USER_ID"] <= 0:
+                raise ValueError()
+        except ValueError:
+            raise SystemExit("TELEGRAM_USER_ID must be a positive numeric Telegram user ID") from None
+    return config
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Private Railway usage Telegram bot")
+    parser.add_argument("--once", action="store_true", help="print one report without Telegram")
+    args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    config = configuration(once=args.once)
+    if args.once:
+        try:
+            print(report(config["RAILWAY_API_TOKEN"], config["RAILWAY_WORKSPACE_ID"]))
+        except APIError as exc:
+            raise SystemExit(f"Could not fetch Railway report: {exc}") from None
+        return
+    user_id = config["TELEGRAM_USER_ID"]
     token = config["TELEGRAM_BOT_TOKEN"]
     offset = None
     logging.info("Bot started")
@@ -179,13 +247,17 @@ def main():
             updates = telegram(token, "getUpdates", payload, timeout=35)
             for update in updates:
                 offset = update["update_id"] + 1
-                if not is_authorized_start(update, user_id):
+                command = authorized_command(update, user_id)
+                if not command:
                     continue
-                try:
-                    text = report(config["RAILWAY_API_TOKEN"], config["RAILWAY_WORKSPACE_ID"])
-                except APIError as exc:
-                    logging.warning("Could not fetch Railway report: %s", exc)
-                    text = "⚠️ Railway status is unavailable. Check the service logs and configuration."
+                if command == "/help":
+                    text = "🚂 /start or /usage — Railway usage report\n❓ /help — show this message"
+                else:
+                    try:
+                        text = report(config["RAILWAY_API_TOKEN"], config["RAILWAY_WORKSPACE_ID"])
+                    except APIError as exc:
+                        logging.warning("Could not fetch Railway report: %s", exc)
+                        text = "⚠️ Railway status is unavailable. Check the service logs and configuration."
                 telegram(token, "sendMessage", {"chat_id": user_id, "text": text})
         except (APIError, KeyError, TypeError) as exc:
             logging.warning("Polling failed: %s", exc)
