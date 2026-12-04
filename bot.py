@@ -38,7 +38,10 @@ def request_json(url, payload, headers=None, timeout=15):
     try:
         with urlopen(request, timeout=timeout) as response:
             result = json.load(response)
-    except (HTTPError, URLError, TimeoutError, OSError, ValueError) as exc:
+    except HTTPError as exc:
+        # Only log the numeric status, never the URL, headers, or response body.
+        raise APIError(f"HTTP {exc.code}") from None
+    except (URLError, TimeoutError, OSError, ValueError) as exc:
         # Never include exception strings: Telegram URLs contain the bot token.
         raise APIError(f"Request failed ({type(exc).__name__})") from None
     if not isinstance(result, dict):
@@ -113,8 +116,8 @@ def report(token, workspace_id, now=None):
     for key, (start, end) in windows.items():
         try:
             values[key] = usage(token, workspace_id, start, end)
-        except APIError:
-            logging.warning("Railway usage for %s is unavailable", key)
+        except APIError as exc:
+            logging.warning("Railway usage for %s is unavailable: %s", key, exc)
             values[key] = None
     elapsed_days = (now - average_start).total_seconds() / 86400
     avg = values["average"] / elapsed_days if values["average"] is not None and elapsed_days > 0 else None
